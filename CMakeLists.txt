@@ -30,7 +30,7 @@ include(FetchContent)
 # 열 모델·센서·PID·레시피·제어 루프가 들어갈 라이브러리.
 # DiffusionCore를 전혀 모른다 → 뒤 프로젝트가 확산 코드 없이 제어 코어만 가져갈 수 있다.
 add_library(ChamberCore STATIC
-    src/Version.cpp
+    src/ThermalModel.cpp
 )
 add_library(Chamber::Core ALIAS ChamberCore)
 

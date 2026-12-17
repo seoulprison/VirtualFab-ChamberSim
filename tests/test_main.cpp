@@ -1,10 +1,147 @@
+#include "chamber/ThermalModel.h"
 #include "chamber/Version.h"
+#include <limits>
+#include <stdexcept>
 
 #include <gtest/gtest.h>
+
+#include <cmath>
 
 // 뼈대 확인용: 제어 코어가 빌드·링크되고 테스트가 CI에서 돈다는 것만 보장한다.
 // 열 모델·PID 테스트가 생기면 이 테스트는 지워도 된다.
 TEST(Skeleton, CoreLinks)
 {
     EXPECT_FALSE(chamber::Version().empty());
+}
+
+namespace
+{
+    chamber::ThermalParams MakeParams()
+    {
+        return chamber::ThermalParams{
+            .heatCapacity = 5000.0,  // C [J/K]
+            .lossCoeff = 10.0,       // h [W/K]
+            .ambient = 25.0,         // T_amb [°C]
+            .maxPower = 15000.0,     // P_max [W]
+        };
+    }
+
+    double Exact(double T0, double Tinf, double tau, double t)
+    {
+        return Tinf + (T0 - Tinf) * std::exp(-t / tau);
+    }
+
+    void RunSteps(chamber::ThermalModel& model, double power, double dt, long steps)
+    {
+        for (long i = 0; i < steps; ++i)
+        {
+            model.Step(power, dt);
+        }
+    }
+}
+
+TEST(ThermalModel, DecaysExponentiallyWhenHeaterOff)
+{
+    const chamber::ThermalParams params = MakeParams();
+    const double T0 = 1000.0;
+    const double dt = 0.1;
+
+    chamber::ThermalModel model(params, T0);
+    const double tau = model.TimeConstant();
+
+    long stepsDone = 0;
+    for (int k = 1; k <= 3; ++k)
+    {
+        const long stepsTarget = std::lround(k * tau / dt);
+        RunSteps(model, 0.0, dt, stepsTarget - stepsDone);
+        stepsDone = stepsTarget;
+
+        const double t = stepsDone * dt;
+        // dt = 0.1 s일 때 오일러 오차는 최대 약 0.04 °C (t = τ) → 여유를 두고 0.1 °C
+        EXPECT_NEAR(model.Temperature(), Exact(T0, params.ambient, tau, t), 0.1) << "t = " << t << " s";
+    }
+}
+
+TEST(ThermalModel, ConvergesToSteadyState)
+{
+    const chamber::ThermalParams params = MakeParams();
+    const double power = 10000.0;
+    const double dt = 1.0;
+
+    chamber::ThermalModel model(params, params.ambient);
+    const double tau = model.TimeConstant();
+
+    RunSteps(model, power, dt, std::lround(15.0 * tau / dt));
+
+    EXPECT_NEAR(model.Temperature(), model.SteadyState(power), 0.01);
+}
+
+TEST(ThermalModel, ClampsHeaterPowerToPhysicalLimits)
+{
+    const chamber::ThermalParams params = MakeParams();
+    const double T0 = 500.0;
+    const double dt = 0.1;
+    const long steps = 1000;
+
+    chamber::ThermalModel overMax(params, T0);
+    chamber::ThermalModel atMax(params, T0);
+    RunSteps(overMax, 2.0 * params.maxPower, dt, steps);
+    RunSteps(atMax, params.maxPower, dt, steps);
+    EXPECT_DOUBLE_EQ(overMax.Temperature(), atMax.Temperature());
+
+    chamber::ThermalModel negative(params, T0);
+    chamber::ThermalModel off(params, T0);
+    RunSteps(negative, -5000.0, dt, steps);
+    RunSteps(off, 0.0, dt, steps);
+    EXPECT_DOUBLE_EQ(negative.Temperature(), off.Temperature());
+
+    EXPECT_DOUBLE_EQ(atMax.SteadyState(2.0 * params.maxPower), atMax.SteadyState(params.maxPower));
+}
+
+TEST(ThermalModel, EulerIsFirstOrderAccurate)
+{
+    const chamber::ThermalParams params = MakeParams();
+    const double T0 = 1000.0;
+
+    auto errorAtTau = [&](double dt)
+    {
+        chamber::ThermalModel model(params, T0);
+        const double tau = model.TimeConstant();
+        const long steps = std::lround(tau / dt);
+
+        RunSteps(model, 0.0, dt, steps);
+
+        const double exact = Exact(T0, params.ambient, tau, steps * dt);
+        return std::abs(model.Temperature() - exact);
+    };
+
+    const double e1 = errorAtTau(1.0);
+    const double e2 = errorAtTau(0.5);
+    const double e4 = errorAtTau(0.25);
+
+    // 1차 방법이면 오차 비율이 2에 가까워야 한다 (미리 계산한 값: 2.0017, 2.0008)
+    // 2차 방법처럼 동작하면 약 4, 계산 실수가 있으면 엉뚱한 값이 나온다
+    EXPECT_NEAR(e1 / e2, 2.0, 0.05);
+    EXPECT_NEAR(e2 / e4, 2.0, 0.05);
+}
+
+TEST(ThermalModel, RejectsNonPhysicalParameters)
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    auto params = MakeParams();
+    params.heatCapacity = 0.0;
+    EXPECT_THROW((void)chamber::ThermalModel(params, 25.0), std::invalid_argument);
+
+    params = MakeParams();
+    params.lossCoeff = -10.0;
+    EXPECT_THROW((void)chamber::ThermalModel(params, 25.0), std::invalid_argument);
+
+    params = MakeParams();
+    params.maxPower = nan;
+    EXPECT_THROW((void)chamber::ThermalModel(params, 25.0), std::invalid_argument);
+
+    chamber::ThermalModel model(MakeParams(), 25.0);
+    EXPECT_THROW(model.Step(0.0, 0.0), std::invalid_argument);
+    EXPECT_THROW(model.Step(0.0, -1.0), std::invalid_argument);
 }
