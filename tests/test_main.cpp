@@ -1,8 +1,10 @@
 #include "chamber/PidController.h"
+#include "chamber/Sensor.h"
 #include "chamber/ThermalModel.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -34,24 +36,42 @@ namespace
 
     struct ClosedLoopResult
     {
-        double finalTemp;
-        double maxTemp;
+        double finalTemp;   // 마지막 온도 [°C]
+        double maxTemp;     // 도중 최고 온도 [°C] → 오버슈트 = maxTemp − setpoint
+        double tailSwing;   // 마지막 1000초 동안 (최고 − 최저) [°C], 0이면 안정
     };
 
-    ClosedLoopResult RunClosedLoop(const chamber::PidGains& gains, double setpoint, double duration, double dt)
+    // 주변 온도에서 시작해 duration [s] 동안 목표 온도를 추종시킨다
+    //   제어기는 센서를 거친 측정값을 보고, 결과는 진짜 온도로 평가한다
+    ClosedLoopResult RunClosedLoop(const chamber::PidGains& gains, double setpoint, double duration, double dt,
+                                   const chamber::SensorParams& sensorParams = {})   // 기본값 = 완벽한 센서
     {
         const chamber::ThermalParams params = MakeParams();
         chamber::ThermalModel plant(params, params.ambient);
         chamber::PidController controller(gains, 0.0, plant.MaxPower());
+        chamber::Sensor sensor(sensorParams, dt);
+
+        const long steps     = std::lround(duration / dt);
+        const long tailStart = steps - std::lround(1000.0 / dt);   // 마지막 1000초가 시작되는 걸음
 
         double maxTemp = plant.Temperature();
-        for (long i = 0; i < std::lround(duration / dt); ++i)
+        double tailMin = std::numeric_limits<double>::infinity();
+        double tailMax = -std::numeric_limits<double>::infinity();
+
+        for (long i = 0; i < steps; ++i)
         {
-            const double power = controller.Update(setpoint, plant.Temperature(), dt);
+            const double measured = sensor.Sample(plant.Temperature());
+            const double power = controller.Update(setpoint, measured, dt);
             plant.Step(power, dt);
+
             maxTemp = std::max(maxTemp, plant.Temperature());
+            if (i >= tailStart)
+            {
+                tailMin = std::min(tailMin, plant.Temperature());
+                tailMax = std::max(tailMax, plant.Temperature());
+            }
         }
-        return { plant.Temperature(), maxTemp };
+        return { plant.Temperature(), maxTemp, tailMax - tailMin };
     }
 }
 
@@ -255,4 +275,93 @@ TEST(PidController, ResetForgetsPreviousMeasurement)
     controller.Reset();
 
     EXPECT_DOUBLE_EQ(controller.Update(500.0, 25.0, dt), 0.0);
+}
+
+TEST(Sensor, DelaysMeasurementByWholeSteps)
+{
+    chamber::Sensor sensor(chamber::SensorParams{ .delay = 0.3 }, 0.1);
+
+    EXPECT_DOUBLE_EQ(sensor.Sample(1.0), 1.0);
+    EXPECT_DOUBLE_EQ(sensor.Sample(2.0), 1.0);
+    EXPECT_DOUBLE_EQ(sensor.Sample(3.0), 1.0);
+    EXPECT_DOUBLE_EQ(sensor.Sample(4.0), 1.0);
+    EXPECT_DOUBLE_EQ(sensor.Sample(5.0), 2.0);
+    EXPECT_DOUBLE_EQ(sensor.Sample(6.0), 3.0);
+}
+
+TEST(Sensor, DefaultIsPerfectSensor)
+{
+    chamber::Sensor sensor(chamber::SensorParams{}, 0.1);
+
+    EXPECT_DOUBLE_EQ(sensor.Sample(25.0), 25.0);
+    EXPECT_DOUBLE_EQ(sensor.Sample(30.0), 30.0);
+}
+
+TEST(Sensor, RejectsInvalidParameters)
+{
+    EXPECT_THROW(chamber::Sensor(chamber::SensorParams{ .delay = -1.0 }, 0.1), std::invalid_argument);
+    EXPECT_THROW(chamber::Sensor(chamber::SensorParams{ .noiseStdDev = -1.0 }, 0.1), std::invalid_argument);
+    EXPECT_THROW(chamber::Sensor(chamber::SensorParams{}, 0.0), std::invalid_argument);
+}
+
+TEST(Sensor, SameSeedGivesSameNoise)
+{
+    const chamber::SensorParams params{ .noiseStdDev = 2.0, .seed = 42 };
+    chamber::Sensor a(params, 0.1);
+    chamber::Sensor b(params, 0.1);
+
+    for (int i = 0; i < 100; ++i)
+    {
+        EXPECT_DOUBLE_EQ(a.Sample(500.0), b.Sample(500.0));
+    }
+}
+
+TEST(Sensor, NoiseHasZeroMeanAndGivenStdDev)
+{
+    const double trueValue = 500.0;
+    const double sigma = 2.0;
+    const int n = 10000;
+    chamber::Sensor sensor(chamber::SensorParams{ .noiseStdDev = sigma, .seed = 42 }, 0.1);
+
+    double sum = 0.0;
+    double sumSq = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        const double noise = sensor.Sample(trueValue) - trueValue;
+        sum += noise;
+        sumSq += noise * noise;
+    }
+
+    const double mean = sum / n;
+    const double stdDev = std::sqrt(sumSq / n - mean * mean);
+
+    EXPECT_NEAR(mean, 0.0, 0.1);
+    EXPECT_NEAR(stdDev, sigma, 0.1);
+}
+
+// 센서 지연이 크면 센 게인의 PI 제어는 진동이 멈추지 않는다
+//   제어기가 40초 전 온도를 보고 반응 → 늘 한발 늦게 가열/차단을 반복
+//   미리 계산한 값: 지연 0 s → 흔들림 0 °C, 지연 40 s → 약 67.8 °C
+TEST(ClosedLoop, SensorDelayCausesSustainedOscillation)
+{
+    const chamber::PidGains gains{ .kp = 200.0, .ki = 2.0 };
+
+    const ClosedLoopResult noDelay = RunClosedLoop(gains, 1000.0, 8000.0, 0.1);
+    const ClosedLoopResult withDelay = RunClosedLoop(gains, 1000.0, 8000.0, 0.1,
+                                                     chamber::SensorParams{ .delay = 40.0 });
+
+    EXPECT_LT(noDelay.tailSwing, 0.1);     // 지연 없음: 안정
+    EXPECT_GT(withDelay.tailSwing, 30.0);  // 지연 40 s: 계속 진동
+}
+
+TEST(ClosedLoop, DerivativeDampsDelayInducedOscillation)
+{
+    const chamber::SensorParams delayed{ .delay = 40.0 };
+
+    const ClosedLoopResult moderateD = RunClosedLoop(chamber::PidGains{ .kp = 200.0, .ki = 2.0, .kd = 2000.0 }, 1000.0, 8000.0, 0.1, delayed);
+    const ClosedLoopResult excessiveD = RunClosedLoop(chamber::PidGains{ .kp = 200.0, .ki = 2.0, .kd = 6000.0 }, 1000.0, 8000.0, 0.1, delayed);
+
+    EXPECT_LT(moderateD.tailSwing, 0.1);              // 적당한 D: 안정
+    EXPECT_NEAR(moderateD.finalTemp, 1000.0, 0.01);   // 안정된 뒤 목표 도달 (I 항 유지)
+    EXPECT_GT(excessiveD.tailSwing, 10.0);            // 과한 D: 다시 진동
 }

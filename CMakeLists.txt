@@ -32,6 +32,7 @@ include(FetchContent)
 add_library(ChamberCore STATIC
     src/ThermalModel.cpp
     src/PidController.cpp
+    src/Sensor.cpp
 )
 add_library(Chamber::Core ALIAS ChamberCore)
 
