@@ -1,3 +1,4 @@
+#include "chamber/PidController.h"
 #include "chamber/ThermalModel.h"
 
 #include <gtest/gtest.h>
@@ -136,4 +137,75 @@ TEST(ThermalModel, RejectsNonPhysicalParameters)
     chamber::ThermalModel model(MakeParams(), 25.0);
     EXPECT_THROW(model.Step(0.0, 0.0), std::invalid_argument);
     EXPECT_THROW(model.Step(0.0, -1.0), std::invalid_argument);
+}
+
+TEST(PidController, ProportionalOnlyLeavesSteadyStateError)
+{
+    const chamber::ThermalParams params = MakeParams();
+    const chamber::PidGains gains{ .kp = 50.0, .ki = 0.0 };
+    const double setpoint = 1000.0;
+    const double dt = 0.1;
+
+    chamber::ThermalModel chamber(params, params.ambient);
+    chamber::PidController controller(gains);
+
+    for (long i = 0; i < std::lround(3000.0 / dt); ++i)
+    {
+        const double power = controller.Update(setpoint, chamber.Temperature(), dt);
+        chamber.Step(power, dt);
+    }
+
+    const double expectedError = params.lossCoeff * (setpoint - params.ambient) / (params.lossCoeff + gains.kp);
+
+    EXPECT_NEAR(setpoint - chamber.Temperature(), expectedError, 0.01);
+}
+
+TEST(PidController, IntegralEliminatesSteadyStateError)
+{
+    const chamber::ThermalParams params = MakeParams();
+    const chamber::PidGains gains{ .kp = 50.0, .ki = 0.5 };
+    const double setpoint = 1000.0;
+    const double dt = 0.1;
+
+    chamber::ThermalModel plant(params, params.ambient);
+    chamber::PidController controller(gains);
+
+    for (long i = 0; i < std::lround(6000.0 / dt); ++i)
+    {
+        const double power = controller.Update(setpoint, plant.Temperature(), dt);
+        plant.Step(power, dt);
+    }
+
+    EXPECT_NEAR(plant.Temperature(), setpoint, 0.01);
+}
+
+TEST(PidController, ResetClearAccumulatedIntegral)
+{
+    const chamber::PidGains gains{ .kp = 50.0, .ki = 0.5 };
+    const double dt = 0.1;
+
+    chamber::PidController used(gains);
+    for (int i = 0; i < 1000; ++i)
+    {
+        used.Update(1000.0, 900.0, dt);
+    }
+
+    used.Reset();
+
+    chamber::PidController fresh(gains);
+
+    EXPECT_DOUBLE_EQ(used.Update(500.0, 400.0, dt), fresh.Update(500.0, 400.0, dt));
+}
+
+TEST(PidController, ValidatesGainsAndTimeStep)
+{
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+
+    EXPECT_THROW(chamber::PidController(chamber::PidGains{ .kp = -1.0, .ki = 0.0 }), std::invalid_argument);
+    EXPECT_THROW(chamber::PidController(chamber::PidGains{ .kp = 1.0,  .ki = nan }), std::invalid_argument);
+
+    EXPECT_NO_THROW(chamber::PidController(chamber::PidGains{ .kp = 0.0, .ki = 0.0 }));
+
+    chamber::PidController controller(chamber::PidGains{ .kp = 1.0, .ki = 1.0 });
+    EXPECT_THROW(controller.Update(100.0, 0.0, 0.0), std::invalid_argument);
 }
