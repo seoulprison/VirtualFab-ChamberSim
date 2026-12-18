@@ -31,6 +31,28 @@ namespace
             model.Step(power, dt);
         }
     }
+
+    struct ClosedLoopResult
+    {
+        double finalTemp;
+        double maxTemp;
+    };
+
+    ClosedLoopResult RunClosedLoop(const chamber::PidGains& gains, double setpoint, double duration, double dt)
+    {
+        const chamber::ThermalParams params = MakeParams();
+        chamber::ThermalModel plant(params, params.ambient);
+        chamber::PidController controller(gains, 0.0, plant.MaxPower());
+
+        double maxTemp = plant.Temperature();
+        for (long i = 0; i < std::lround(duration / dt); ++i)
+        {
+            const double power = controller.Update(setpoint, plant.Temperature(), dt);
+            plant.Step(power, dt);
+            maxTemp = std::max(maxTemp, plant.Temperature());
+        }
+        return { plant.Temperature(), maxTemp };
+    }
 }
 
 TEST(ThermalModel, DecaysExponentiallyWhenHeaterOff)
@@ -208,4 +230,15 @@ TEST(PidController, ValidatesGainsAndTimeStep)
 
     chamber::PidController controller(chamber::PidGains{ .kp = 1.0, .ki = 1.0 });
     EXPECT_THROW(controller.Update(100.0, 0.0, 0.0), std::invalid_argument);
+}
+
+TEST(PidController, AntiWindupLimitsOvershootAfterSaturation)
+{
+    const chamber::PidGains gains{ .kp = 50.0, .ki = 0.5 };
+    const double setpoint = 1000.0;
+
+    const ClosedLoopResult result = RunClosedLoop(gains, setpoint, 6000.0, 0.1);
+
+    EXPECT_LT(result.maxTemp - setpoint, 50.0);
+    EXPECT_NEAR(result.finalTemp, setpoint, 0.01);
 }
