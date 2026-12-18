@@ -184,7 +184,7 @@ TEST(PidController, IntegralEliminatesSteadyStateError)
     EXPECT_NEAR(result.finalTemp, setpoint, 0.01);
 }
 
-TEST(PidController, ResetClearAccumulatedIntegral)
+TEST(PidController, ResetClearsAccumulatedIntegral)
 {
     const chamber::PidGains gains{ .kp = 50.0, .ki = 0.5 };
     const double dt = 0.1;
@@ -213,6 +213,8 @@ TEST(PidController, ValidatesGainsAndTimeStep)
 
     chamber::PidController controller(chamber::PidGains{ .kp = 1.0, .ki = 1.0 });
     EXPECT_THROW(controller.Update(100.0, 0.0, 0.0), std::invalid_argument);
+
+    EXPECT_THROW(chamber::PidController(chamber::PidGains{ .kp = 1.0, .ki = 0.0, .kd = -1.0 }), std::invalid_argument);
 }
 
 TEST(PidController, AntiWindupLimitsOvershootAfterSaturation)
@@ -224,4 +226,33 @@ TEST(PidController, AntiWindupLimitsOvershootAfterSaturation)
 
     EXPECT_LT(result.maxTemp - setpoint, 50.0);
     EXPECT_NEAR(result.finalTemp, setpoint, 0.01);
+}
+
+TEST(PidController, DerivativeIgnoresSetpointJump)
+{
+    chamber::PidController controller(chamber::PidGains{ .kp = 0.0, .ki = 0.0, .kd = 100.0 });
+    const double dt = 0.1;
+
+    EXPECT_DOUBLE_EQ(controller.Update(100.0, 50.0, dt), 0.0);
+    EXPECT_DOUBLE_EQ(controller.Update(500.0, 50.0, dt), 0.0);
+}
+
+TEST(PidController, DerivativeOpposesTemperatureChange)
+{
+    chamber::PidController controller(chamber::PidGains{ .kp = 0.0, .ki = 0.0, .kd = 100.0 });
+    const double dt = 0.1;
+
+    controller.Update(500.0, 50.0, dt);
+    EXPECT_NEAR(controller.Update(500.0, 60.0, dt), -10000.0, 1e-6);
+}
+
+TEST(PidController, ResetForgetsPreviousMeasurement)
+{
+    chamber::PidController controller(chamber::PidGains{ .kp = 0.0, .ki = 0.0, .kd = 100.0 });
+    const double dt = 0.1;
+
+    controller.Update(1000.0, 1000.0, dt);
+    controller.Reset();
+
+    EXPECT_DOUBLE_EQ(controller.Update(500.0, 25.0, dt), 0.0);
 }

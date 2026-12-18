@@ -32,12 +32,12 @@ namespace chamber
 	{
 		RequireNonNegative(gains_.kp, "kp");
 		RequireNonNegative(gains_.ki, "ki");
+		RequireNonNegative(gains_.kd, "kd");
 
 		if (!(outputMin_ < outputMax_))
 		{
 			throw std::invalid_argument("PidController: outputMin must be < outputMax");
 		}
-
 	}
 
 	double PidController::Update(double setpoint, double measured, double dt)
@@ -45,8 +45,13 @@ namespace chamber
 		RequirePositive(dt, "dt [s]");
 		const double error = setpoint - measured;
 
+		const double derivative = hasPrevMeasured_ ? -(measured - prevMeasured_) / dt : 0.0;
+		prevMeasured_ = measured;
+		hasPrevMeasured_ = true;
+
 		const double candidateIntegral = integral_ + error * dt;
-		const double unclamped = gains_.kp * error + gains_.ki * candidateIntegral;
+		const double unclamped = gains_.kp * error + gains_.ki * candidateIntegral
+		                       + gains_.kd * derivative;
 
 		const bool pushingAboveMax = (unclamped > outputMax_) && (error > 0.0);
 		const bool pushingBelowMin = (unclamped < outputMin_) && (error < 0.0);
@@ -56,12 +61,14 @@ namespace chamber
 			integral_ = candidateIntegral;
 		}
 
-		const double output = gains_.kp * error + gains_.ki * integral_;
+		const double output = gains_.kp * error + gains_.ki * integral_
+		                    + gains_.kd * derivative;
 		return std::clamp(output, outputMin_, outputMax_);
 	}
 
 	void PidController::Reset()
 	{
 		integral_ = 0.0;
+		hasPrevMeasured_ = false;
 	}
 }
