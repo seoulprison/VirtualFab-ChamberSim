@@ -166,39 +166,22 @@ TEST(PidController, ProportionalOnlyLeavesSteadyStateError)
     const chamber::ThermalParams params = MakeParams();
     const chamber::PidGains gains{ .kp = 50.0, .ki = 0.0 };
     const double setpoint = 1000.0;
-    const double dt = 0.1;
 
-    chamber::ThermalModel chamber(params, params.ambient);
-    chamber::PidController controller(gains);
+    const ClosedLoopResult result = RunClosedLoop(gains, setpoint, 3000.0, 0.1);
 
-    for (long i = 0; i < std::lround(3000.0 / dt); ++i)
-    {
-        const double power = controller.Update(setpoint, chamber.Temperature(), dt);
-        chamber.Step(power, dt);
-    }
+    const double expectedError = params.lossCoeff * (setpoint - params.ambient) / (params.lossCoeff + gains.kp);   // 162.5 °C
 
-    const double expectedError = params.lossCoeff * (setpoint - params.ambient) / (params.lossCoeff + gains.kp);
-
-    EXPECT_NEAR(setpoint - chamber.Temperature(), expectedError, 0.01);
+    EXPECT_NEAR(setpoint - result.finalTemp, expectedError, 0.01);
 }
 
 TEST(PidController, IntegralEliminatesSteadyStateError)
 {
-    const chamber::ThermalParams params = MakeParams();
     const chamber::PidGains gains{ .kp = 50.0, .ki = 0.5 };
     const double setpoint = 1000.0;
-    const double dt = 0.1;
 
-    chamber::ThermalModel plant(params, params.ambient);
-    chamber::PidController controller(gains);
+    const ClosedLoopResult result = RunClosedLoop(gains, setpoint, 6000.0, 0.1);
 
-    for (long i = 0; i < std::lround(6000.0 / dt); ++i)
-    {
-        const double power = controller.Update(setpoint, plant.Temperature(), dt);
-        plant.Step(power, dt);
-    }
-
-    EXPECT_NEAR(plant.Temperature(), setpoint, 0.01);
+    EXPECT_NEAR(result.finalTemp, setpoint, 0.01);
 }
 
 TEST(PidController, ResetClearAccumulatedIntegral)
